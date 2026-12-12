@@ -16,22 +16,29 @@ Changing a widget re-runs the page, but nothing expensive is recomputed.
 Each step clears everything downstream of it, so stale results never mix.
 """
 
+import time
 from datetime import date, datetime
 
 import pandas as pd
 import streamlit as st
 
 from comparator import (
+    EVENTS_COL,
+    PRIORITY_EVENTS,
+    PRIORITY_LAST_EVENT,
     add_case_type_column,
     apply_output_filters,
-    build_output,
+    build_output_priority,
     extract_tags_from_outdated,
     find_difference_cases,
     find_outdated_cases,
     load_pleteo,
     load_smartflow,
     outdated_status_report,
-    select_by_country_distribution,
+    parse_event_counts,
+    rank_pool,
+    select_by_country_priority,
+    sort_output_by_priority,
     validate_comparator_history,
 )
 from github_manager import (
@@ -115,10 +122,10 @@ _PRODUCT_DATA_KEYS = [
     # SketchUp Comparator only
     '_sku_excl_map', '_val_params', '_cmp_info', '_opt_statuses', '_opt_tags',
     '_mach_bounds', '_applied_cfg', '_show_diff_tbl', '_show_outd_tbl',
-    '_show_excl_tbl', '_draft_checked',
+    '_show_excl_tbl', '_draft_checked', '_load_note', '_pre_priority',
     # SketchUp Prioritizer only (listed here so either page clears them)
     '_pr_sf_df', '_pr_pl_df', '_pr_sf_name', '_pr_pl_name', '_pr_results_df',
-    '_pr_outdated_df', '_pr_output_df', '_pr_confirmed', '_pr_verified_ids',
+    '_pr_outdated_df', '_pr_output_df', '_pr_confirmed', '_pr_verified_ids', '_pr_load_note',
 ]
 if st.session_state.get("_active_product") != PRODUCT:
     for _k in _PRODUCT_DATA_KEYS:
@@ -141,6 +148,7 @@ for k, v in {
     "_applied_cfg":      None,     # snapshot + funnel + country counts from Apply
     "_focused_pool":     None,     # pool produced by Apply Filters
     "_pre_result":       None,
+    "_pre_priority":     None,     # priority the current preview was built with
     "_output_df":        None,
     "_confirmed_comp":   False,
     "_comp_batches":     None,
@@ -159,12 +167,21 @@ for k, v in {
     "_show_diff_tbl":    False,
     "_show_outd_tbl":    False,
     "_show_excl_tbl":    False,
+    "_load_note":        "",       # how long the last Process Files took
 }.items():
     if k not in st.session_state:
         st.session_state[k] = v
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
+# What the timing note says about the Pleteo reader (see pleteo_io.py)
+_READER_LABEL = {
+    "calamine-lean": "fast reader",
+    "calamine":      "fast reader",
+    "openpyxl":      "standard reader — slower; python-calamine is not active",
+    "csv":           "CSV",
+}
+
 _FILTER_WIDGET_KEYS = (
     "reinv_statuses", "outd_inc_tags", "outd_exc_tags",
     "comp_mach_min", "comp_mach_max",
@@ -207,6 +224,7 @@ def _reset_from(stage):
         stage = "preview"
     if stage == "preview":
         st.session_state._pre_result    = None
+        st.session_state._pre_priority  = None
         st.session_state._excl_preview  = set()
         st.session_state._country_alloc = {}
         st.session_state._req_count     = 0
@@ -260,24 +278,29 @@ process_clicked = pf1.button(
 if not _both_uploaded:
     pf2.caption("Upload both files, then click **Process Files**.")
 elif _already_processed:
-    pf2.caption("✅ These files are already processed.")
+    pf2.caption("✅ These files are already processed" + (f" — {st.session_state._load_note}" if st.session_state._load_note else "."))
 else:
     pf2.caption(
-        "Files selected — click **Process Files** to read them. "
-        "The Pleteo .xlsx can take up to a minute."
+        "Files selected — click **Process Files** to read them."
     )
 
 if process_clicked:
     _sf_new, _pl_new, _errs = None, None, []
+    _t_sf = _t_pl = 0.0
     try:
         with st.spinner(f"Reading Smartflow ({sf_upload.size / 1e6:.1f} MB)…"):
-            _sf_new = load_smartflow(sf_upload.getvalue())
+            _t = time.perf_counter()
+            # The event count is optional: kept (as `_events`) only if the file has it.
+            _sf_new = load_smartflow(sf_upload.getvalue(), extra_cols=(EVENTS_COL,))
+            _t_sf = time.perf_counter() - _t
     except Exception as e:
         _errs.append(f"Smartflow file error: {e}")
-    if not _errs:       # fail fast: don't spend a minute on Pleteo if Smartflow is unreadable
+    if not _errs:       # fail fast: don't read Pleteo if Smartflow is unreadable
         try:
             with st.spinner(f"Reading Pleteo ({pl_upload.size / 1e6:.1f} MB)… please wait"):
+                _t = time.perf_counter()
                 _pl_new = load_pleteo(pl_upload.getvalue(), pl_upload.name)
+                _t_pl = time.perf_counter() - _t
         except Exception as e:
             _errs.append(f"Pleteo file error: {e}")
 
@@ -292,6 +315,11 @@ if process_clicked:
         st.session_state._sku_excl_map   = {}
         st.session_state._val_params     = None
         st.session_state._show_excl_tbl  = False
+        _rd = _pl_new.attrs.get("pleteo_reader", "")
+        st.session_state._load_note = (
+            f"Smartflow {_t_sf:.1f} s · Pleteo {_t_pl:.1f} s"
+            + (f" ({_READER_LABEL.get(_rd, _rd)})" if _rd else "")
+        )
         _reset_from("comparison")
         st.rerun()
 
@@ -311,6 +339,9 @@ if pl_df is not None and not _required_pl.issubset(pl_df.columns):
     st.warning("⚠️ Cached Pleteo data was outdated — please re-upload and process it.")
 
 files_ready = sf_df is not None and pl_df is not None
+# Event counts are optional: without them the page works as before, minus the
+# events column and the "prioritise by events" option.
+events_loaded = sf_df is not None and "_events" in sf_df.columns
 
 if files_ready:
     fi1, fi2 = st.columns(2)
@@ -366,6 +397,8 @@ if (
     if _d_df is not None:
         if "Case Type" not in _d_df.columns:       # draft saved before Case Type existed
             _d_df = add_case_type_column(_d_df)
+        if EVENTS_COL in _d_df.columns:            # a CSV round-trip turns blanks into floats (12.0)
+            _d_df[EVENTS_COL] = parse_event_counts(_d_df[EVENTS_COL])
         st.session_state._output_df      = _d_df
         st.session_state._draft_sha      = _d_sha
         st.session_state._draft_restored = True
@@ -838,6 +871,44 @@ else:
 
 st.divider()
 
+# ── Case priority ─────────────────────────────────────────────────────────────
+# Only RECORDS a choice; it is used when Generate Preview (or Refill) runs.
+st.subheader("Case Priority")
+st.caption(
+    "Decides which cases are picked when a country has more available than the "
+    "number you ask for. Choosing events also lists the final file from the most "
+    "events to the fewest. Applies to **Difference** cases; Outdated cases are "
+    "always picked by most recent Last Event."
+)
+_PRIORITY_LABELS = {
+    PRIORITY_LAST_EVENT: "Most recent Last Event first (default)",
+    PRIORITY_EVENTS:     "Most events first (greatest to least), then most recent Last Event",
+}
+priority_choice = st.radio(
+    "Prioritise cases by",
+    options=[PRIORITY_LAST_EVENT, PRIORITY_EVENTS],
+    format_func=_PRIORITY_LABELS.get,
+    key="priority_radio",
+    disabled=(not cmp_ready) or (not events_loaded) or focus_outd,
+)
+if cmp_ready and not events_loaded:
+    st.warning(
+        "⚠️ Event counts were not found in the loaded Smartflow data, so the "
+        f"**{EVENTS_COL}** column and event-based priority are unavailable. Check "
+        f"that the file has a **{EVENTS_COL}** column, then upload and process it again."
+    )
+elif cmp_ready and focus_outd:
+    st.caption(
+        "ℹ️ Focus is **Outdated** — priority does not apply; "
+        "cases are picked by most recent Last Event."
+    )
+
+# What a run will really use: only Difference cases, and only when counts are loaded.
+with_events  = bool(applied is not None and applied["focus"] == "Difference" and events_loaded)
+priority_eff = priority_choice if with_events else None
+
+st.divider()
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # SECTION 5 — PREVIEW & GENERATE
@@ -871,16 +942,24 @@ if not can_generate:
         st.caption("Select countries and set their case counts to enable the preview.")
     else:
         st.caption(f"Tick the override to generate more than {MAX_CASES} cases.")
+else:
+    st.caption(
+        "Cases will be picked by **"
+        + ("number of events (greatest to least), then most recent Last Event"
+           if priority_eff == PRIORITY_EVENTS else "most recent Last Event")
+        + "**."
+    )
 
 if gen_preview_clicked:
     _pool = st.session_state._focused_pool
-    _ids  = select_by_country_distribution(_pool, country_alloc)
-    _pre  = build_output(_pool, _ids)
+    _ids  = select_by_country_priority(_pool, country_alloc, priority_eff)
+    _pre  = build_output_priority(_pool, _ids, priority_eff, include_events=with_events)
     # Focus is exclusive, so every case in the applied pool is of that type.
     _pre["Type"] = applied["focus"]
     _pre = add_case_type_column(_pre)
 
     st.session_state._pre_result      = _pre
+    st.session_state._pre_priority    = priority_eff
     st.session_state._output_df       = None
     st.session_state._confirmed_comp  = False
     st.session_state._excl_preview    = set()
@@ -899,7 +978,19 @@ if pre_result is not None:
         ~pre_result["Case ID"].isin(excl_preview)
     ].reset_index(drop=True)
 
+    pre_priority = st.session_state._pre_priority      # None = most recent Last Event
+    _pre_rule = (
+        "number of events (greatest to least), then most recent Last Event"
+        if pre_priority == PRIORITY_EVENTS else "most recent Last Event"
+    )
+
     st.subheader("Preview")
+    st.caption(f"Cases picked by **{_pre_rule}**.")
+    if with_events and priority_eff != pre_priority:
+        st.info(
+            f"ℹ️ The priority selected in Section 4 no longer matches this preview, which was "
+            f"built with **{_pre_rule}**. Click **Generate Preview** to rebuild it."
+        )
     type_counts = active_preview["Type"].value_counts().to_dict()
     pm1, pm2, pm3, pm4 = st.columns(4)
     pm1.metric("In Output",  len(active_preview))
@@ -908,7 +999,7 @@ if pre_result is not None:
     pm4.metric("Excluded",   len(excl_preview))
 
     preview_cols = ["Case ID", "Organization Name", "Country", "Case Type",
-                    "No. ofMachines", "Last Event", "Type"]
+                    "No. ofMachines", EVENTS_COL, "Last Event", "Type"]
     disp_cols = [c for c in preview_cols if c in active_preview.columns]
 
     sel_event = st.dataframe(
@@ -949,13 +1040,20 @@ if pre_result is not None:
                 need   = alloc_n - kept_n
                 if need <= 0:
                     continue
-                candidates = focused_pool[
-                    (focused_pool["_country"] == country)
-                    & (~focused_pool["_case_id"].isin(all_seen))
-                    & (~focused_pool["_case_id"].isin(bl_ids))
-                ].sort_values("_last_event", ascending=False).head(need)
+                # Replacements follow the rule this preview was built with.
+                candidates = rank_pool(
+                    focused_pool[
+                        (focused_pool["_country"] == country)
+                        & (~focused_pool["_case_id"].isin(all_seen))
+                        & (~focused_pool["_case_id"].isin(bl_ids))
+                    ],
+                    pre_priority,
+                ).head(need)
                 if not candidates.empty:
-                    new_rows.append(build_output(focused_pool, set(candidates["_case_id"])))
+                    new_rows.append(build_output_priority(
+                        focused_pool, set(candidates["_case_id"]), pre_priority,
+                        include_events=EVENTS_COL in pre_result.columns,
+                    ))
 
             if new_rows:
                 additions = pd.concat(new_rows, ignore_index=True)
@@ -963,8 +1061,9 @@ if pre_result is not None:
                 additions = add_case_type_column(additions)
                 # Keep the excluded rows inside pre_result so they stay visible in
                 # the "Excluded" list and can still be added to the black list.
-                st.session_state._pre_result = pd.concat(
-                    [pre_result, additions], ignore_index=True
+                st.session_state._pre_result = sort_output_by_priority(
+                    pd.concat([pre_result, additions], ignore_index=True),
+                    pre_priority,
                 )
                 st.session_state._sel_reset += 1
                 st.success(f"✅ Added {len(additions)} replacement case(s).")
