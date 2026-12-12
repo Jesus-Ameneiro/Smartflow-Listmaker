@@ -7,8 +7,11 @@ import io
 import re
 from datetime import datetime
 
+import numpy as np
 import pandas as pd
 from dateutil.relativedelta import relativedelta
+
+from pleteo_io import parse_last_event, read_pleteo_xlsx
 
 # Only load the columns we actually need — reduces memory by ~60%
 _SF_COLS = ["Case ID", "No. ofMachines", "Last Event", "Country",
@@ -27,13 +30,44 @@ def _parse_machines(val):
         return None
 
 
+# Optional Smartflow column: number of events on the case. It is NOT part of
+# _SF_COLS — a caller asks for it with load_smartflow(..., extra_cols=(EVENTS_COL,)),
+# so pages that do not ask (the Tekla pages) load exactly what they always did.
+EVENTS_COL = "No. ofEvents"
+
+
+def parse_event_counts(series):
+    """
+    Parse event-count text ("93,265", "812", " 4 ") into a nullable Int64 column.
+    Accepted: plain digits, or digits with correctly placed thousands commas
+    ("1,234,567"), optionally ending in ".0" (a number that went through a float).
+    Anything else — blank, text, negative, fractional, "1,2,3", absurdly large —
+    becomes <NA>: a malformed value is left blank, never guessed or rounded.
+    """
+    txt = series.astype("string").str.strip()
+    shape = txt.str.fullmatch(r"\d+(\.0+)?|\d{1,3}(,\d{3})+(\.0+)?").fillna(False).astype(bool)
+    num = pd.to_numeric(
+        txt.str.replace(",", "", regex=False).where(shape), errors="coerce"
+    ).astype("float64")
+    valid = np.isfinite(num) & (num <= 2 ** 53)
+    return pd.Series(np.where(valid, num, np.nan), index=series.index).astype("Int64")
+
+
 # ── Loaders ───────────────────────────────────────────────────────────────────
 
-def load_smartflow(src):
-    """Load and prune Smartflow CSV. Accepts raw bytes or a file-like object."""
+def load_smartflow(src, extra_cols=()):
+    """
+    Load and prune Smartflow CSV. Accepts raw bytes or a file-like object.
+
+    `extra_cols` names OPTIONAL columns to keep when the file has them. When the
+    event-count column is kept, a numeric `_events` column is added next to the
+    other computed columns. With the default (no extras) the result is exactly
+    what this function always returned.
+    """
     raw = src if isinstance(src, (bytes, bytearray)) else src.read()
     avail = pd.read_csv(io.BytesIO(raw), nrows=0).columns.str.strip().tolist()
-    cols  = [c for c in _SF_COLS if c in avail]
+    cols  = [c for c in list(_SF_COLS) + [c for c in extra_cols if c not in _SF_COLS]
+             if c in avail]
     dtypes = {c: "category" for c in ["Country", "Case Status"] if c in cols}
     df = pd.read_csv(
         io.BytesIO(raw), usecols=cols,
@@ -52,6 +86,8 @@ def load_smartflow(src):
     )
     df["_case_id"]  = df["Case ID"].astype(str).str.strip()
     df["_country"]  = df["Country"].astype(str).str.strip().astype("category")
+    if EVENTS_COL in df.columns:                       # only when asked for AND present
+        df["_events"] = parse_event_counts(df[EVENTS_COL])
     return df
 
 
@@ -68,13 +104,10 @@ def load_pleteo(src, file_name: str = ""):
         cols  = [c for c in _PL_COLS if c in avail]
         dtypes = {c: "category" for c in ["Investigation Status"] if c in cols}
         df    = pd.read_csv(io.BytesIO(raw), usecols=cols, dtype=dtypes)
+        df.attrs["pleteo_reader"] = "csv"
     elif name.endswith((".xlsx", ".xls")):
-        avail = pd.read_excel(io.BytesIO(raw), nrows=0).columns.str.strip().tolist()
-        cols  = [c for c in _PL_COLS if c in avail]
-        df    = pd.read_excel(
-            io.BytesIO(raw), usecols=cols,
-            engine="openpyxl",
-        )
+        # One pass, fast reader when available (see pleteo_io.py); same columns as before.
+        df = read_pleteo_xlsx(raw, _PL_COLS)
         if "Investigation Status" in df.columns:
             df["Investigation Status"] = df["Investigation Status"].astype("category")
     else:
@@ -88,9 +121,7 @@ def load_pleteo(src, file_name: str = ""):
         raise ValueError(f"Pleteo file is missing columns: {missing}")
 
     df["_case_id"]    = df["External Case ID"].astype(str).str.strip()
-    df["_last_event"] = pd.to_datetime(
-        df["Last Event"].astype(str).str.strip(), errors="coerce"
-    )
+    df["_last_event"] = parse_last_event(df["Last Event"])
 
     machines_col = next(
         (c for c in df.columns if "total machines" in c.lower()), None
@@ -500,3 +531,109 @@ def apply_output_filters(
         steps.append(("After website filters", len(pool)))
 
     return pool.reset_index(drop=True), steps
+
+
+# ── Case priority & event counts (SketchUp Comparator, Difference focus) ──────
+# Additive again: nothing above this section was rewritten to make these work.
+# With priority "last_event" every function here defers to the code the Comparator
+# has always used, so the default picks are exactly what they were before.
+
+PRIORITY_LAST_EVENT = "last_event"   # most recent Last Event first (the default)
+PRIORITY_EVENTS     = "events"       # most events first, then most recent Last Event
+
+
+def _check_priority(priority):
+    if priority in (None, PRIORITY_LAST_EVENT, PRIORITY_EVENTS):
+        return priority
+    raise ValueError(f"Unknown priority {priority!r}; use 'last_event' or 'events'.")
+
+
+def _order_by_events(events, last_event):
+    """
+    Row positions ordered: most events first; equal counts -> most recent Last
+    Event first; still equal -> original order. Missing counts / dates go last.
+    The position is the final key, so the order never depends on how a sort
+    algorithm happens to treat ties.
+    """
+    keys = pd.DataFrame({
+        "_e": events.reset_index(drop=True),
+        "_d": last_event.reset_index(drop=True),
+        "_p": np.arange(len(events)),
+    })
+    return keys.sort_values(
+        ["_e", "_d", "_p"], ascending=[False, False, True]
+    )["_p"].to_numpy()
+
+
+def _rank_by_events(df):
+    """A Smartflow pool (with `_events` and `_last_event`) ordered best-first by events."""
+    if "_events" not in df.columns:
+        raise ValueError("Event counts are not loaded - cannot prioritise by events.")
+    return df.iloc[_order_by_events(df["_events"], df["_last_event"])]
+
+
+def rank_pool(df, priority=PRIORITY_LAST_EVENT):
+    """A Smartflow pool ordered best-first for `priority`."""
+    if _check_priority(priority) == PRIORITY_EVENTS:
+        return _rank_by_events(df)
+    # Same call select_by_country_distribution and the original Refill use.
+    return df.sort_values("_last_event", ascending=False)
+
+
+def select_by_country_priority(sf_df, country_alloc, priority=PRIORITY_LAST_EVENT):
+    """
+    Like select_by_country_distribution — a set of Case IDs, up to n per country —
+    but `priority` chooses how each country's pool is ranked before the cut:
+      "last_event" (default) most recent Last Event first. This calls
+                   select_by_country_distribution itself, so it cannot differ.
+      "events"     most events first, then most recent Last Event.
+    """
+    if _check_priority(priority) != PRIORITY_EVENTS:
+        return select_by_country_distribution(sf_df, country_alloc)
+    if "_events" not in sf_df.columns:
+        raise ValueError("Event counts are not loaded - cannot prioritise by events.")
+    selected = set()
+    for country, n in country_alloc.items():
+        pool = sf_df[sf_df["_country"] == country]
+        selected.update(_rank_by_events(pool)["_case_id"].head(int(n)).tolist())
+    return selected
+
+
+def build_output_priority(sf_df, selected_ids, priority=None, include_events=False):
+    """
+    build_output with two optional extras:
+      priority "events"  -> rows listed most events first (then most recent Last
+                            Event). Any other priority keeps build_output's order.
+      include_events     -> a `No. ofEvents` column of whole numbers (blank when
+                            unknown) right after `No. ofMachines`.
+    With neither, the result equals build_output(sf_df, selected_ids).
+    """
+    priority = _check_priority(priority)
+    out = sf_df[sf_df["_case_id"].isin(selected_ids)]
+    if priority == PRIORITY_EVENTS:
+        out = _rank_by_events(out)
+    keep = [c for c in OUTPUT_COLS if c in out.columns]
+    res = out[keep].reset_index(drop=True)
+    if include_events and "_events" in out.columns:
+        pos = (res.columns.get_loc("No. ofMachines") + 1
+               if "No. ofMachines" in res.columns else len(res.columns))
+        res.insert(pos, EVENTS_COL, out["_events"].reset_index(drop=True))
+    return res
+
+
+def sort_output_by_priority(df, priority=None):
+    """
+    Re-order an OUTPUT-format frame (e.g. after a Refill added rows) to match the
+    priority. Only "events" defines an order inside the file; for any other
+    priority, or a frame without the events column, it is returned unchanged.
+    """
+    if _check_priority(priority) != PRIORITY_EVENTS or EVENTS_COL not in df.columns or df.empty:
+        return df
+    events = pd.to_numeric(df[EVENTS_COL], errors="coerce")
+    if "Last Event" in df.columns:
+        when = pd.to_datetime(
+            df["Last Event"].astype(str).str.strip(), format="%d-%b-%y", errors="coerce"
+        )
+    else:
+        when = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
+    return df.iloc[_order_by_events(events, when)].reset_index(drop=True)
