@@ -23,12 +23,14 @@ import pandas as pd
 import streamlit as st
 
 from comparator import (
+    DEFAULT_MIN_EVENTS,
     EVENTS_COL,
     PRIORITY_EVENTS,
     PRIORITY_LAST_EVENT,
     add_case_type_column,
     apply_output_filters,
     build_output_priority,
+    eligible_by_country,
     extract_tags_from_outdated,
     find_difference_cases,
     find_outdated_cases,
@@ -122,7 +124,7 @@ _PRODUCT_DATA_KEYS = [
     # SketchUp Comparator only
     '_sku_excl_map', '_val_params', '_cmp_info', '_opt_statuses', '_opt_tags',
     '_mach_bounds', '_applied_cfg', '_show_diff_tbl', '_show_outd_tbl',
-    '_show_excl_tbl', '_draft_checked', '_load_note', '_pre_priority',
+    '_show_excl_tbl', '_draft_checked', '_load_note', '_pre_priority', '_pre_min_events', '_pre_short',
     # SketchUp Prioritizer only (listed here so either page clears them)
     '_pr_sf_df', '_pr_pl_df', '_pr_sf_name', '_pr_pl_name', '_pr_results_df',
     '_pr_outdated_df', '_pr_output_df', '_pr_confirmed', '_pr_verified_ids', '_pr_load_note',
@@ -149,6 +151,8 @@ for k, v in {
     "_focused_pool":     None,     # pool produced by Apply Filters
     "_pre_result":       None,
     "_pre_priority":     None,     # priority the current preview was built with
+    "_pre_min_events":   None,     # minimum-events threshold it was built with (None = No limit)
+    "_pre_short":        [],       # [(country, asked, got)] where the threshold left too few
     "_output_df":        None,
     "_confirmed_comp":   False,
     "_comp_batches":     None,
@@ -225,6 +229,8 @@ def _reset_from(stage):
     if stage == "preview":
         st.session_state._pre_result    = None
         st.session_state._pre_priority  = None
+        st.session_state._pre_min_events = None
+        st.session_state._pre_short     = []
         st.session_state._excl_preview  = set()
         st.session_state._country_alloc = {}
         st.session_state._req_count     = 0
@@ -876,13 +882,14 @@ st.divider()
 st.subheader("Case Priority")
 st.caption(
     "Decides which cases are picked when a country has more available than the "
-    "number you ask for. Choosing events also lists the final file from the most "
-    "events to the fewest. Applies to **Difference** cases; Outdated cases are "
-    "always picked by most recent Last Event."
+    "number you ask for. Choosing events takes the newest Last Event year first "
+    "(2026, then 2025 …) and, inside each year, the cases with the most events; the "
+    "final file is listed in that same order. Applies to **Difference** cases; "
+    "Outdated cases are always picked by most recent Last Event."
 )
 _PRIORITY_LABELS = {
     PRIORITY_LAST_EVENT: "Most recent Last Event first (default)",
-    PRIORITY_EVENTS:     "Most events first (greatest to least), then most recent Last Event",
+    PRIORITY_EVENTS:     "Most events first inside each Last Event year (newest year first)",
 }
 priority_choice = st.radio(
     "Prioritise cases by",
@@ -903,9 +910,73 @@ elif cmp_ready and focus_outd:
         "cases are picked by most recent Last Event."
     )
 
+# Minimum events — only meaningful when prioritising by events.
+_min_enabled = bool(cmp_ready and events_loaded and not focus_outd
+                    and priority_choice == PRIORITY_EVENTS)
+mn_a, mn_b, _ = st.columns([1.3, 1, 3])
+with mn_b:
+    st.markdown("<br>", unsafe_allow_html=True)
+    no_limit = st.checkbox(
+        "No limit", value=False, key="min_events_nolimit", disabled=not _min_enabled,
+        help="Tick to consider every case, however few events it has.",
+    )
+with mn_a:
+    min_events_val = st.number_input(
+        "Minimum events per case", min_value=1, value=DEFAULT_MIN_EVENTS, step=1,
+        key="min_events_val", disabled=(not _min_enabled) or no_limit,
+        help="Cases with fewer events than this are left out before the cases are picked.",
+    )
+if not _min_enabled:
+    st.caption("ℹ️ The minimum number of events applies only when prioritising by events.")
+elif no_limit:
+    st.caption("No limit — every case is eligible, however few events it has.")
+elif min_events_val is None:
+    st.warning("⚠️ Enter a minimum number of events, or tick **No limit**. "
+               "Generate Preview stays disabled until you do.")
+else:
+    st.caption(
+        f"Cases with fewer than **{int(min_events_val):,}** events are left out before "
+        "the cases are picked (a case with exactly this many is kept)."
+    )
+
 # What a run will really use: only Difference cases, and only when counts are loaded.
 with_events  = bool(applied is not None and applied["focus"] == "Difference" and events_loaded)
 priority_eff = priority_choice if with_events else None
+_by_events   = priority_eff == PRIORITY_EVENTS
+min_missing  = bool(_by_events and not no_limit and min_events_val is None)
+min_eff      = int(min_events_val) if (_by_events and not no_limit and min_events_val is not None) else None
+
+
+def _rule_text(priority, min_events):
+    """One-line description of how cases were / will be picked."""
+    if priority == PRIORITY_EVENTS:
+        return (
+            "Last Event year (newest first), then number of events (greatest to least), "
+            "then most recent Last Event, "
+            + (f"minimum {min_events:,} events" if min_events else "no minimum on events")
+        )
+    return "most recent Last Event"
+
+
+# How many cases clear the minimum, per country (a cheap count on the applied pool).
+if min_eff and st.session_state._focused_pool is not None and available_countries:
+    _elig = eligible_by_country(st.session_state._focused_pool, min_eff)
+    with st.expander(f"📊 Cases with at least {min_eff:,} events, per country", expanded=False):
+        st.dataframe(
+            pd.DataFrame(
+                [{"Country": c, "Available Cases": country_counts[c],
+                  f"With ≥ {min_eff:,} events": _elig.get(c, 0)} for c in available_countries]
+            ).sort_values("Available Cases", ascending=False),
+            width="stretch", hide_index=True,
+        )
+    _short_now = [(c, country_alloc[c], _elig.get(c, 0)) for c in selected_countries
+                  if country_alloc.get(c, 0) > _elig.get(c, 0)]
+    if _short_now:
+        st.warning(
+            "⚠️ Fewer cases meet the minimum than requested — these countries will return "
+            "fewer cases: " + "; ".join(f"**{c}** {asked} requested, {have} eligible"
+                                        for c, asked, have in _short_now) + "."
+        )
 
 st.divider()
 
@@ -928,6 +999,7 @@ can_generate = bool(
     and selected_countries
     and total_requested > 0
     and (total_requested <= MAX_CASES or override_limit)
+    and not min_missing
 )
 
 gen_preview_clicked = st.button(
@@ -940,26 +1012,30 @@ if not can_generate:
         st.caption("Apply the changed filters to enable the preview.")
     elif not selected_countries or total_requested == 0:
         st.caption("Select countries and set their case counts to enable the preview.")
+    elif min_missing:
+        st.caption("Enter a minimum number of events, or tick No limit, to enable the preview.")
     else:
         st.caption(f"Tick the override to generate more than {MAX_CASES} cases.")
 else:
-    st.caption(
-        "Cases will be picked by **"
-        + ("number of events (greatest to least), then most recent Last Event"
-           if priority_eff == PRIORITY_EVENTS else "most recent Last Event")
-        + "**."
-    )
+    st.caption(f"Cases will be picked by **{_rule_text(priority_eff, min_eff)}**.")
 
 if gen_preview_clicked:
     _pool = st.session_state._focused_pool
-    _ids  = select_by_country_priority(_pool, country_alloc, priority_eff)
+    _ids  = select_by_country_priority(_pool, country_alloc, priority_eff, min_eff)
     _pre  = build_output_priority(_pool, _ids, priority_eff, include_events=with_events)
+    # Where the minimum left a country with fewer cases than asked for.
+    _got  = (_pool[_pool["_case_id"].isin(_ids)]["_country"].astype(str).value_counts().to_dict()
+             if min_eff else {})
+    _short = ([(c, int(n), int(_got.get(str(c), 0))) for c, n in country_alloc.items()
+               if int(n) > int(_got.get(str(c), 0))] if min_eff else [])
     # Focus is exclusive, so every case in the applied pool is of that type.
     _pre["Type"] = applied["focus"]
     _pre = add_case_type_column(_pre)
 
     st.session_state._pre_result      = _pre
     st.session_state._pre_priority    = priority_eff
+    st.session_state._pre_min_events  = min_eff
+    st.session_state._pre_short       = _short
     st.session_state._output_df       = None
     st.session_state._confirmed_comp  = False
     st.session_state._excl_preview    = set()
@@ -979,17 +1055,22 @@ if pre_result is not None:
     ].reset_index(drop=True)
 
     pre_priority = st.session_state._pre_priority      # None = most recent Last Event
-    _pre_rule = (
-        "number of events (greatest to least), then most recent Last Event"
-        if pre_priority == PRIORITY_EVENTS else "most recent Last Event"
-    )
+    pre_min      = st.session_state._pre_min_events    # None = No limit
+    _pre_rule    = _rule_text(pre_priority, pre_min)
 
     st.subheader("Preview")
     st.caption(f"Cases picked by **{_pre_rule}**.")
-    if with_events and priority_eff != pre_priority:
+    if with_events and (priority_eff != pre_priority or min_eff != pre_min):
         st.info(
-            f"ℹ️ The priority selected in Section 4 no longer matches this preview, which was "
-            f"built with **{_pre_rule}**. Click **Generate Preview** to rebuild it."
+            f"ℹ️ The Case Priority settings now selected no longer match this preview, which "
+            f"was built with **{_pre_rule}**. Click **Generate Preview** to rebuild it."
+        )
+    if st.session_state._pre_short:
+        st.info(
+            "ℹ️ Not enough cases meet the minimum of "
+            f"**{pre_min:,}** events in: "
+            + "; ".join(f"**{c}** ({got} of {asked})" for c, asked, got in st.session_state._pre_short)
+            + "."
         )
     type_counts = active_preview["Type"].value_counts().to_dict()
     pm1, pm2, pm3, pm4 = st.columns(4)
@@ -1048,6 +1129,7 @@ if pre_result is not None:
                         & (~focused_pool["_case_id"].isin(bl_ids))
                     ],
                     pre_priority,
+                    pre_min,
                 ).head(need)
                 if not candidates.empty:
                     new_rows.append(build_output_priority(
