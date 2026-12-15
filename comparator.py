@@ -539,7 +539,9 @@ def apply_output_filters(
 # has always used, so the default picks are exactly what they were before.
 
 PRIORITY_LAST_EVENT = "last_event"   # most recent Last Event first (the default)
-PRIORITY_EVENTS     = "events"       # most events first, then most recent Last Event
+PRIORITY_EVENTS     = "events"       # newest Last Event YEAR first; inside a year, most events first
+
+DEFAULT_MIN_EVENTS = 10              # the page's starting threshold; None / 0 = "No limit"
 
 
 def _check_priority(priority):
@@ -548,46 +550,102 @@ def _check_priority(priority):
     raise ValueError(f"Unknown priority {priority!r}; use 'last_event' or 'events'.")
 
 
+def normalize_min_events(min_events):
+    """
+    The minimum-events threshold as an int, or None for "No limit".
+    None and 0 both mean No limit. A negative or non-whole number is an error:
+    it would silently filter something the caller did not ask for.
+    """
+    if min_events is None:
+        return None
+    if isinstance(min_events, bool):
+        raise ValueError("min_events must be a whole number, not True/False.")
+    try:
+        as_float = float(min_events)
+    except (TypeError, ValueError):
+        raise ValueError(f"min_events must be a whole number, got {min_events!r}.") from None
+    if as_float != as_float or as_float != int(as_float):      # NaN or fractional
+        raise ValueError(f"min_events must be a whole number, got {min_events!r}.")
+    n = int(as_float)
+    if n < 0:
+        raise ValueError(f"min_events cannot be negative, got {min_events!r}.")
+    return n or None
+
+
+def filter_min_events(df, min_events):
+    """
+    Keep the cases with at least `min_events` events (>=). None / 0 = No limit:
+    the frame comes back untouched. A case whose count is unknown cannot be shown
+    to meet a minimum, so it is dropped whenever a minimum is in force.
+    """
+    n = normalize_min_events(min_events)
+    if n is None:
+        return df
+    if "_events" not in df.columns:
+        raise ValueError("Event counts are not loaded - cannot apply a minimum number of events.")
+    return df[(df["_events"] >= n).fillna(False).to_numpy(dtype=bool)]
+
+
+def eligible_by_country(df, min_events):
+    """{country: cases that meet the minimum} for every country present in `df`."""
+    kept = filter_min_events(df, min_events)
+    counts = kept["_country"].astype(str).value_counts()
+    return {str(c): int(counts.get(str(c), 0)) for c in df["_country"].astype(str).unique()}
+
+
 def _order_by_events(events, last_event):
     """
-    Row positions ordered: most events first; equal counts -> most recent Last
-    Event first; still equal -> original order. Missing counts / dates go last.
-    The position is the final key, so the order never depends on how a sort
-    algorithm happens to treat ties.
+    Row positions ordered:
+      1. Last Event YEAR, newest first (2026 before 2025 ...);
+      2. inside a year, MOST EVENTS first;
+      3. equal counts -> most recent Last Event date first;
+      4. still equal -> original order.
+    Missing counts / dates go last in their key. The position is the final key,
+    so the order never depends on how a sort algorithm treats ties.
     """
+    when = pd.to_datetime(last_event.reset_index(drop=True))
     keys = pd.DataFrame({
+        "_y": when.dt.year,
         "_e": events.reset_index(drop=True),
-        "_d": last_event.reset_index(drop=True),
+        "_d": when,
         "_p": np.arange(len(events)),
     })
     return keys.sort_values(
-        ["_e", "_d", "_p"], ascending=[False, False, True]
+        ["_y", "_e", "_d", "_p"], ascending=[False, False, False, True]
     )["_p"].to_numpy()
 
 
 def _rank_by_events(df):
-    """A Smartflow pool (with `_events` and `_last_event`) ordered best-first by events."""
+    """A Smartflow pool (with `_events` and `_last_event`) ordered best-first: year, then events."""
     if "_events" not in df.columns:
         raise ValueError("Event counts are not loaded - cannot prioritise by events.")
     return df.iloc[_order_by_events(df["_events"], df["_last_event"])]
 
 
-def rank_pool(df, priority=PRIORITY_LAST_EVENT):
-    """A Smartflow pool ordered best-first for `priority`."""
+def rank_pool(df, priority=PRIORITY_LAST_EVENT, min_events=None):
+    """
+    A Smartflow pool ordered best-first for `priority`, after dropping the cases
+    below `min_events` (None / 0 = No limit, nothing dropped).
+    """
+    df = filter_min_events(df, min_events)
     if _check_priority(priority) == PRIORITY_EVENTS:
         return _rank_by_events(df)
     # Same call select_by_country_distribution and the original Refill use.
     return df.sort_values("_last_event", ascending=False)
 
 
-def select_by_country_priority(sf_df, country_alloc, priority=PRIORITY_LAST_EVENT):
+def select_by_country_priority(sf_df, country_alloc, priority=PRIORITY_LAST_EVENT, min_events=None):
     """
     Like select_by_country_distribution — a set of Case IDs, up to n per country —
     but `priority` chooses how each country's pool is ranked before the cut:
       "last_event" (default) most recent Last Event first. This calls
                    select_by_country_distribution itself, so it cannot differ.
-      "events"     most events first, then most recent Last Event.
+      "events"     newest Last Event year first, then most events, then most
+                   recent Last Event date.
+    `min_events` (None / 0 = No limit) removes the cases with fewer events BEFORE
+    the cut, so a country with too few qualifying cases returns fewer than asked.
     """
+    sf_df = filter_min_events(sf_df, min_events)
     if _check_priority(priority) != PRIORITY_EVENTS:
         return select_by_country_distribution(sf_df, country_alloc)
     if "_events" not in sf_df.columns:
@@ -602,8 +660,9 @@ def select_by_country_priority(sf_df, country_alloc, priority=PRIORITY_LAST_EVEN
 def build_output_priority(sf_df, selected_ids, priority=None, include_events=False):
     """
     build_output with two optional extras:
-      priority "events"  -> rows listed most events first (then most recent Last
-                            Event). Any other priority keeps build_output's order.
+      priority "events"  -> rows listed newest Last Event year first, most events
+                            first inside each year. Any other priority keeps
+                            build_output's order.
       include_events     -> a `No. ofEvents` column of whole numbers (blank when
                             unknown) right after `No. ofMachines`.
     With neither, the result equals build_output(sf_df, selected_ids).
